@@ -14,7 +14,7 @@ const ACCENT: Color32 = Color32::from_rgb(255, 140, 30);
 const DIM_DOT: Color32 = Color32::from_rgb(110, 180, 255);
 const BOOST_DOT: Color32 = Color32::from_rgb(80, 210, 120);
 const PANEL: Color32 = Color32::from_rgb(30, 30, 34);
-const LAUNCH_LEVEL: f32 = 1.2; // brightness set when Glow opens (120%)
+const LAUNCH_LEVEL: f32 = 1.0; // brightness set when Glow opens (100%)
 const STEPS: f32 = 16.0; // tunable: one brightness key step = 1/16 of the brightness range
 const FAST_AFTER_KEY: Duration = Duration::from_millis(600); // keep updating every frame after a key press, so synced screens follow macOS's dimming
 const DEBOUNCE: Duration = Duration::from_millis(60); // macOS's dimming must stand still this long before Glow moves it into the boost
