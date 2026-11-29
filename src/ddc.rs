@@ -1,6 +1,7 @@
 //! Hardware dimming for external monitors over DDC, through the optional `m1ddc` tool (see docs/how-it-works.md).
 //! m1ddc is slow, so one worker thread runs it. It always acts on the latest level, so there is no backlog.
 
+use objc2::rc::Retained;
 use objc2_foundation::{NSString, NSUserDefaults};
 use std::collections::HashMap;
 use std::io::Read;
@@ -11,6 +12,8 @@ use std::time::{Duration, Instant};
 const PATHS: [&str; 2] = ["/opt/homebrew/bin/m1ddc", "/usr/local/bin/m1ddc"]; // a GUI app has no shell PATH
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(2);
 const QUIT_TIMEOUT: Duration = Duration::from_secs(5); // longest quit waits for the restore
+const CONFIRM_TRIES: u32 = 3; // a monitor can lag behind a write
+const CONFIRM_DELAY: Duration = Duration::from_millis(300);
 
 enum Link {
     Probing,
@@ -22,7 +25,8 @@ enum Link {
 #[derive(Default)]
 struct Monitor {
     baseline: Option<u32>, // the person's own luminance, held while dimmed
-    written: Option<u32>,  // what the monitor shows; None = unknown after a failed write
+    written: Option<u32>,  // what the monitor shows; None = unknown
+    dirty: bool,           // it may not show the baseline, so the baseline is also saved on disk
     failed: bool,          // use software dimming until the next dim session starts or ends
 }
 
@@ -32,6 +36,7 @@ enum Step {
     Forget,
     Read,
     Write(u32),
+    Restore(u32), // write the baseline and read it back
 }
 
 struct State {
@@ -91,17 +96,76 @@ fn plan(level: f32, m: &Monitor) -> Step {
     match m.baseline {
         None if full(level) => Step::Idle,
         None => Step::Read,
+        Some(b) if full(level) => {
+            if m.dirty { Step::Restore(b) } else { Step::Forget }
+        }
         Some(b) => {
-            let target = if full(level) { b } else { luminance(b, level) };
-            if m.written != Some(target) {
-                Step::Write(target)
-            } else if full(level) {
-                Step::Forget
-            } else {
-                Step::Idle
-            }
+            let target = luminance(b, level);
+            if m.written != Some(target) { Step::Write(target) } else { Step::Idle }
         }
     }
+}
+
+/// A monitor was (re)connected. A saved baseline means an earlier restore was never confirmed.
+fn adopt(m: &mut Monitor, saved: Option<u32>) {
+    m.failed = false;
+    m.written = None;
+    if let Some(b) = saved {
+        m.baseline = Some(b);
+        m.dirty = true;
+    }
+}
+
+/// Record a step's outcome: the value now on the monitor, or Err with what a rescue write left there.
+fn finish(m: &mut Monitor, step: &Step, result: Result<u32, Option<u32>>, saved: Option<u32>, same_session: bool) {
+    match result {
+        Ok(v) if *step == Step::Read => {
+            if saved.is_some() {
+                adopt(m, saved); // the reading may be a dimmed value
+            } else {
+                m.baseline = Some(v);
+                m.written = Some(v);
+            }
+        }
+        Ok(v) => {
+            m.written = Some(v);
+            if matches!(step, Step::Restore(_)) {
+                m.dirty = false;
+            }
+        }
+        Err(rescued) => {
+            if *step != Step::Read {
+                m.written = rescued;
+            }
+            m.failed = same_session; // also stops an unconfirmed restore from looping
+        }
+    }
+}
+
+/// True once a read-back returns `want`.
+fn confirm(want: u32, delay: Duration, mut read: impl FnMut() -> Option<u32>) -> bool {
+    (0..CONFIRM_TRIES).any(|_| {
+        std::thread::sleep(delay);
+        read() == Some(want)
+    })
+}
+
+fn key(uuid: &str) -> Retained<NSString> {
+    NSString::from_str(&format!("ddcBaseline.{uuid}"))
+}
+
+fn load(uuid: &str) -> Option<u32> {
+    NSUserDefaults::standardUserDefaults().stringForKey(&key(uuid))?.to_string().parse().ok()
+}
+
+/// Save the baseline, or clear it with None.
+fn store(uuid: &str, baseline: Option<u32>) {
+    let defaults = NSUserDefaults::standardUserDefaults();
+    match baseline {
+        Some(b) => defaults.setInteger_forKey(b as isize, &key(uuid)),
+        None => defaults.removeObjectForKey(&key(uuid)),
+    }
+    defaults.synchronize(); // hand it to the preferences daemon now, in case Glow is killed next
 }
 
 /// Run m1ddc and return its output, or None if it fails or takes too long.
@@ -141,11 +205,16 @@ fn worker(path: &str, shared: &Shared) {
             let restore: Vec<(String, u32)> = s
                 .monitors
                 .iter()
-                .filter_map(|(u, m)| m.baseline.filter(|b| m.written != Some(*b)).map(|b| (u.clone(), b)))
+                .filter_map(|(u, m)| m.baseline.filter(|_| m.dirty).map(|b| (u.clone(), b)))
                 .collect();
             drop(s);
-            for (uuid, b) in restore {
-                set(path, &uuid, b);
+            // Write them all first, so a slow read-back can't delay another monitor's restore.
+            // Anything unconfirmed when QUIT_TIMEOUT ends stays saved for the next launch.
+            let written: Vec<_> = restore.into_iter().filter(|(u, b)| set(path, u, *b)).collect();
+            for (uuid, b) in written {
+                if confirm(b, CONFIRM_DELAY, || get(path, &uuid)) {
+                    store(&uuid, None);
+                }
             }
             lock.lock().unwrap().done = true;
             wake.notify_all();
@@ -157,15 +226,16 @@ fn worker(path: &str, shared: &Shared) {
             let uuid = run(path, &["display", "list", "detailed"])
                 .and_then(|out| parse_list(&out).into_iter().find(|(i, _)| *i == id))
                 .map(|(_, u)| u);
+            let saved = uuid.as_deref().and_then(load);
             // A monitor seen before may hold a dimmed value, so keep its link even if a read would fail now.
-            let known = uuid.as_ref().is_some_and(|u| lock.lock().unwrap().monitors.contains_key(u));
+            let known = saved.is_some() || uuid.as_ref().is_some_and(|u| lock.lock().unwrap().monitors.contains_key(u));
             let uuid = uuid.filter(|u| known || get(path, u).is_some());
             s = lock.lock().unwrap();
             let state = &mut *s;
             if let Some(link) = state.links.get_mut(&id) {
                 *link = match uuid {
                     Some(u) => {
-                        state.monitors.entry(u.clone()).or_default().failed = false;
+                        adopt(state.monitors.entry(u.clone()).or_default(), saved);
                         Link::Ready(u)
                     }
                     None => Link::Unsupported,
@@ -185,40 +255,39 @@ fn worker(path: &str, shared: &Shared) {
             s = wake.wait(s).unwrap();
             continue;
         };
-        let baseline = state.monitors.get(&uuid).and_then(|m| m.baseline);
         if step == Step::Forget {
             if let Some(m) = state.monitors.get_mut(&uuid) {
                 *m = Monitor::default();
             }
             continue;
         }
+        let Some(m) = state.monitors.get_mut(&uuid) else { continue };
+        let baseline = m.baseline;
+        // The first dim write of a session: save the baseline before the monitor can change.
+        let save = matches!(step, Step::Write(_)) && !m.dirty;
+        m.dirty |= save;
         drop(s);
+        if save {
+            store(&uuid, baseline);
+        }
 
-        // `result`: the value now on the monitor, or Err with what a rescue write left there.
         let result = match step {
             Step::Read => get(path, &uuid).ok_or(None),
+            Step::Restore(b) if set(path, &uuid, b) && confirm(b, CONFIRM_DELAY, || get(path, &uuid)) => {
+                store(&uuid, None);
+                Ok(b)
+            }
+            Step::Restore(_) => Err(None),
             Step::Write(v) if set(path, &uuid, v) => Ok(v),
             // A dim write failed: try to put the baseline back, so software dimming doesn't stack on it.
-            _ => Err(baseline.filter(|b| !full(level) && set(path, &uuid, *b))),
+            _ => Err(baseline.filter(|b| set(path, &uuid, *b))),
         };
+        let saved = if step == Step::Read { load(&uuid) } else { None };
 
         s = lock.lock().unwrap();
         let same_session = full(s.level) == full(level);
         if let Some(m) = s.monitors.get_mut(&uuid) {
-            match result {
-                Ok(v) => {
-                    if step == Step::Read {
-                        m.baseline = Some(v);
-                    }
-                    m.written = Some(v);
-                }
-                Err(rescued) => {
-                    if step != Step::Read {
-                        m.written = rescued;
-                    }
-                    m.failed = same_session;
-                }
-            }
+            finish(m, &step, result, saved, same_session);
         }
     }
 }
@@ -290,7 +359,8 @@ impl Ddc {
 
 #[cfg(test)]
 mod tests {
-    use super::{luminance, parse_list, plan, shape, Monitor, Step};
+    use super::{adopt, confirm, finish, luminance, parse_list, plan, shape, Monitor, Step, CONFIRM_TRIES};
+    use std::time::Duration;
 
     #[test]
     fn curve_keeps_the_ends_and_dims_faster_above_one() {
@@ -318,14 +388,55 @@ mod tests {
 
     #[test]
     fn plan_writes_only_during_and_after_a_dim_session() {
-        let m = |baseline, written| Monitor { baseline, written, failed: false };
-        assert_eq!(plan(1.0, &m(None, None)), Step::Idle); // never dimmed: never write
-        assert_eq!(plan(0.5, &m(None, None)), Step::Read);
-        assert_eq!(plan(0.5, &m(Some(60), Some(60))), Step::Write(30));
-        assert_eq!(plan(0.501, &m(Some(60), Some(30))), Step::Idle); // same integer
-        assert_eq!(plan(1.0, &m(Some(60), Some(30))), Step::Write(60));
-        assert_eq!(plan(1.0, &m(Some(60), None)), Step::Write(60));
-        assert_eq!(plan(1.0, &m(Some(60), Some(60))), Step::Forget);
-        assert_eq!(plan(0.5, &Monitor { failed: true, ..m(Some(60), None) }), Step::Idle);
+        let m = |baseline, written, dirty| Monitor { baseline, written, dirty, failed: false };
+        assert_eq!(plan(1.0, &m(None, None, false)), Step::Idle); // never dimmed: never write
+        assert_eq!(plan(0.5, &m(None, None, false)), Step::Read);
+        assert_eq!(plan(1.0, &m(Some(60), Some(60), false)), Step::Forget); // read, but never written
+        assert_eq!(plan(0.5, &m(Some(60), Some(60), false)), Step::Write(30));
+        assert_eq!(plan(0.501, &m(Some(60), Some(30), true)), Step::Idle); // same integer
+        assert_eq!(plan(1.0, &m(Some(60), Some(30), true)), Step::Restore(60));
+        assert_eq!(plan(1.0, &m(Some(60), Some(60), true)), Step::Restore(60)); // e.g. an unconfirmed rescue
+        assert_eq!(plan(0.5, &Monitor { failed: true, ..m(Some(60), None, true) }), Step::Idle);
+    }
+
+    #[test]
+    fn a_killed_dim_session_keeps_the_original_baseline() {
+        // Glow was killed with a 100 monitor at 50. The new process finds the saved 100.
+        let mut m = Monitor::default();
+        adopt(&mut m, Some(100));
+        assert_eq!(plan(0.5, &m), Step::Write(50)); // not 25
+        assert_eq!(plan(1.0, &m), Step::Restore(100));
+        finish(&mut m, &Step::Restore(100), Ok(100), None, true);
+        assert_eq!(plan(1.0, &m), Step::Forget);
+    }
+
+    #[test]
+    fn a_read_never_replaces_a_saved_baseline() {
+        let mut m = Monitor::default();
+        finish(&mut m, &Step::Read, Ok(50), Some(100), true);
+        assert_eq!((m.baseline, m.dirty), (Some(100), true));
+    }
+
+    #[test]
+    fn an_unconfirmed_restore_keeps_the_baseline_and_waits() {
+        let mut m = Monitor::default();
+        adopt(&mut m, Some(100));
+        finish(&mut m, &Step::Restore(100), Err(None), None, true);
+        assert_eq!((m.baseline, m.dirty), (Some(100), true));
+        assert_eq!(plan(1.0, &m), Step::Idle); // no retry loop
+        adopt(&mut m, Some(100)); // reconnected
+        assert_eq!(plan(1.0, &m), Step::Restore(100));
+    }
+
+    #[test]
+    fn confirm_allows_a_lagging_monitor_but_not_one_that_ignores_the_write() {
+        let mut reads = [None, Some(50), Some(100)].into_iter();
+        assert!(confirm(100, Duration::ZERO, || reads.next().unwrap()));
+        let mut tries = 0;
+        assert!(!confirm(100, Duration::ZERO, || {
+            tries += 1;
+            Some(50)
+        }));
+        assert_eq!(tries, CONFIRM_TRIES);
     }
 }

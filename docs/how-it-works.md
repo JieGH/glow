@@ -78,17 +78,23 @@ display dims together:
 - If your monitor still looks brighter than the Mac when dimmed, make it dim faster with
   `defaults write io.github.jiegh.glow ddcCurve -float 1.5`, then reopen Glow. The monitor gets
   `round(baseline × level^ddcCurve)`. Default 1.0, range 0.25–4. It applies to all DDC monitors.
-- At 100%, with Sync off, or on quit, Glow writes the baseline back and forgets it. The next
-  session reads it again. Quit waits up to 5 s for this. If Glow never dimmed, it never writes.
+- Before the first dim write, Glow saves the baseline for that monitor (by UUID) in its user
+  defaults (`ddcBaseline.<UUID>`).
+- At 100%, with Sync off, or on quit, Glow writes the baseline back and reads it again, up to 3
+  times, 300 ms apart. Only a matching read clears the saved value. The next session then reads
+  the monitor again. Quit waits up to 5 s. If Glow never dimmed, it never writes.
 - A background thread runs `m1ddc` and sends only the latest value, skipping repeats. Each command
   is stopped after 2 s.
-- If the probe fails, the display uses software dimming until it is reconnected. If a later read or
-  write fails, it uses software dimming until dimming next starts or ends. Glow keeps the baseline
-  until a restore succeeds. If restoring also fails, the monitor can stay dimmed, with software
-  dimming on top.
-- A reconnected monitor keeps its baseline while Glow runs.
-- **A force-quit or crash leaves the monitor at the dimmed value.** The same can happen if you
-  unplug a dimmed monitor and then quit Glow. Reset it with the monitor's own buttons.
+- If the probe fails, the display uses software dimming until it is reconnected. If a later read,
+  write or restore check fails, it uses software dimming until dimming next starts or ends, or the
+  monitor reconnects. Glow keeps the baseline until a restore is confirmed. Until then, the monitor
+  can stay dimmed, with software dimming on top when you dim.
+- When Glow finds a monitor (at launch or on reconnect) with a saved baseline, it uses that instead
+  of the current luminance. At 100% or with Sync off, it restores it at once.
+- **A force-quit or crash leaves the monitor dimmed until you reopen Glow.** The same applies if you
+  unplug a dimmed monitor: reconnect it while Glow runs, or reopen Glow later. If you set the
+  brightness with the monitor's buttons in between, Glow overwrites it with the saved value
+  ([ADR 7](adr/0007-saved-ddc-baseline.md)).
 
 ## The menu-bar icon
 

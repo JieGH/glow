@@ -45,6 +45,7 @@ Right-click the sun for a short menu.
 
 It depends on your monitor, cable and port. Otherwise Glow dims in software. If Glow crashes or is
 force-quit while dimmed, or you unplug a dimmed monitor and then quit, the monitor can stay dimmed.
+Reopen Glow with the monitor connected to restore it.
 
 ## Install
 
